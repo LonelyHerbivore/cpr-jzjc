@@ -1,0 +1,76 @@
+name: Build Windows plugin
+
+on:
+  push:
+    branches: [windows-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}\backend\target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zyycn/codex-proxy-rs
+          ref: c932b964fb39b9c32db4f8336c7712bcff37eb86
+          path: .cache/cpr-sdk
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare Windows source and toolchains
+        shell: pwsh
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+          npm install --global pnpm@9.12.2
+          python scripts/prepare_windows.py
+      - name: Test and build plugin
+        shell: pwsh
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend build
+          node scripts/api_smoke.mjs
+          cargo fmt --manifest-path backend/Cargo.toml --check
+          cargo test --manifest-path backend/Cargo.toml --locked
+          cargo clippy --manifest-path backend/Cargo.toml --locked --all-targets -- -D warnings
+          python scripts/collect_licenses.py
+          cargo build --manifest-path backend/Cargo.toml --locked --release --target x86_64-pc-windows-msvc
+      - name: Build pinned CPR packager
+        shell: pwsh
+        run: |
+          cargo build --manifest-path .cache/cpr-sdk/backend/apps/plugin-cli/Cargo.toml --locked --release --target x86_64-pc-windows-msvc
+      - name: Package and verify
+        shell: pwsh
+        run: |
+          & "backend/target/x86_64-pc-windows-msvc/release/cpr-plugin.exe" package --manifest plugin.json --binary backend/target/x86_64-pc-windows-msvc/release/modeltrace-health.exe --target x86_64-pc-windows-msvc --resource-map web=frontend/dist --output-dir dist
+          $pkg = Get-ChildItem dist/*.tar.gz
+          if (@($pkg).Count -ne 1) { throw "Expected one package" }
+          python scripts/verify_artifact.py $pkg.FullName x86_64-pc-windows-msvc
+          $unpacked = Join-Path $env:RUNNER_TEMP 'cpr-plugin-unpacked'
+          New-Item -ItemType Directory -Path $unpacked -ErrorAction Stop | Out-Null
+          tar.exe -xf $pkg.FullName -C $unpacked
+          python scripts/protocol_smoke.py --binary (Join-Path $unpacked 'bin/modeltrace-health.exe') -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: plugin-x86_64-pc-windows-msvc
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
