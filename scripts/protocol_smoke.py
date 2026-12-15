@@ -62,6 +62,63 @@ def model_reply(count=330):
     # Alternating low/high values: passes lm-detector's language-model sequence check.
     return ','.join(str((i*137)%177+1 if i%2==0 else 178+(i*89)%178) for i in range(count))
 
+def child_process_ids(pid):
+    """Return direct child PIDs using the native process list on each platform."""
+    if os.name != 'nt':
+        return set(Path(f'/proc/{pid}/task/{pid}/children').read_text().split())
+
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wintypes.DWORD),
+            ('cntUsage', wintypes.DWORD),
+            ('th32ProcessID', wintypes.DWORD),
+            ('th32DefaultHeapID', ctypes.c_size_t),
+            ('th32ModuleID', wintypes.DWORD),
+            ('cntThreads', wintypes.DWORD),
+            ('th32ParentProcessID', wintypes.DWORD),
+            ('pcPriClassBase', wintypes.LONG),
+            ('dwFlags', wintypes.DWORD),
+            ('szExeFile', wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    snapshot = kernel32.CreateToolhelp32Snapshot
+    snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    snapshot.restype = wintypes.HANDLE
+    first = kernel32.Process32FirstW
+    next_entry = kernel32.Process32NextW
+    for func in (first, next_entry):
+        func.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        func.restype = wintypes.BOOL
+    close = kernel32.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+
+    handle = snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    children = set()
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    try:
+        if not first(handle, ctypes.byref(entry)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        while True:
+            if entry.th32ParentProcessID == pid:
+                children.add(str(entry.th32ProcessID))
+            if not next_entry(handle, ctypes.byref(entry)):
+                error = ctypes.get_last_error()
+                if error != 18:  # ERROR_NO_MORE_FILES
+                    raise ctypes.WinError(error)
+                break
+    finally:
+        close(handle)
+    return children
+
+
 class Host:
     def __init__(self, binary=BINARY, state=None, protocol_version=7):
         self.protocol_version=protocol_version
@@ -1480,7 +1537,7 @@ class Integration(unittest.TestCase):
         self.config(lowConfidencePercent=0,degradedPercent=100)
         identity=self.submit();original=self.host.callback;workers=set()
         def callback(method,p,body):
-            workers.update(Path(f'/proc/{self.host.process.pid}/task/{self.host.process.pid}/children').read_text().split())
+            workers.update(child_process_ids(self.host.process.pid))
             if method=='host.model.stream_read':
                 return model_events({'type':'response.completed','response':{'output':[{'content':[{'type':'output_text','text':'1,2,3'}]}]}},end=True)
             return original(method,p,body)
