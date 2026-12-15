@@ -1,4 +1,4 @@
-"""Verify archive digests, isolated-page resources, ELF architecture, and packaged in-process scoring."""
+"""Verify archive digests, isolated-page resources, executable architecture, and packaged in-process scoring."""
 import hashlib
 import json
 import os
@@ -11,7 +11,18 @@ from html.parser import HTMLParser
 from protocol_smoke import Host
 
 ELF_MACHINE={"x86_64-unknown-linux-gnu":62,"aarch64-unknown-linux-gnu":183}
-TARGETS=ELF_MACHINE
+WINDOWS_TARGET="x86_64-pc-windows-msvc"
+TARGETS={**ELF_MACHINE, WINDOWS_TARGET:0x8664}
+def validate_pe(data):
+    if len(data)<64 or data[:2]!=b"MZ":
+        raise ValueError("Expected Windows PE executable")
+    offset=int.from_bytes(data[60:64],"little")
+    if offset+26>len(data) or data[offset:offset+4]!=b"PE\x00\x00":
+        raise ValueError("Invalid PE header")
+    if int.from_bytes(data[offset+4:offset+6],"little")!=0x8664:
+        raise ValueError("Expected AMD64 PE machine")
+    if int.from_bytes(data[offset+24:offset+26],"little")!=0x20b:
+        raise ValueError("Expected PE32+ optional header")
 def validate_elf(header, target):
     if len(header) < 20 or header[:6] != b"\x7fELF\x02\x01":
         raise ValueError("Expected a 64-bit little-endian ELF file")
@@ -38,11 +49,15 @@ with tempfile.TemporaryDirectory(prefix='modeltrace-package-check-') as director
     for field in ('publisher', 'name', 'version', 'engines', 'main', 'runtime', 'state'):
         assert manifest[field] == source_manifest[field], f'Manifest field differs from source: {field}'
     assert manifest['package']['protocolVersion'] == 7
-    assert manifest['package']['target'] == {'os': 'linux', 'architecture': target.split('-')[0]}
+    assert manifest['package']['target'] == {'os': 'windows' if target==WINDOWS_TARGET else 'linux', 'architecture': target.split('-')[0]}
     assert set(manifest['package']['files']) == {manifest['main'], *manifest['resources']}
     for path, expected in manifest['package']['files'].items():
         assert hashlib.sha256((root/path).read_bytes()).hexdigest() == expected, path
-    validate_elf((root/manifest['main']).read_bytes()[:20], target)
+    if target==WINDOWS_TARGET:
+        assert manifest['main'].endswith('.exe')
+        validate_pe((root/manifest['main']).read_bytes())
+    else:
+        validate_elf((root/manifest['main']).read_bytes()[:20], target)
     class Page(HTMLParser):
         def handle_starttag(self,tag,attrs):
             a=dict(attrs)
@@ -54,7 +69,7 @@ with tempfile.TemporaryDirectory(prefix='modeltrace-package-check-') as director
     Page().feed((root/'web/index.html').read_text())
     assert not (root/'runtime').exists(), 'Python runtime must no longer be packaged'
     # Score through the packaged binary: the detector is embedded and decoded in-process.
-    host=Host(binary=root/'bin/modeltrace-health')
+    host=Host(binary=root/manifest['main'])
     try:
         b=host.request('api/bootstrap');host_models=b['banks']['active']['models'];config=b['config'];config.update(keyId='key-test',lowConfidencePercent=0,degradedPercent=100,retryDelaySeconds=0)
         host.request('api/config',{'config':config,'revision':b['configRevision']})
