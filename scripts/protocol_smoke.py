@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import select
+import queue
 import struct
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import unittest
 from urllib.parse import parse_qsl, urlencode
 
 ROOT=Path(__file__).resolve().parents[1]
-BINARY=ROOT/"backend/target/debug/modeltrace-health"
+BINARY=ROOT/("backend/target/debug/modeltrace-health.exe" if os.name=="nt" else "backend/target/debug/modeltrace-health")
 LMFPD=ROOT/"vendor/lmfpd/data"
 def raw(v): return json.dumps(v,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
 
@@ -77,6 +78,21 @@ class Host:
         env=os.environ.copy()
         command=[str(binary)]
         self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
+        # Windows select() only accepts sockets, not subprocess pipes. Drain the
+        # stdout pipe on a dedicated thread and enforce the same RPC timeout.
+        if os.name == 'nt':
+            self._stdout_queue=queue.Queue()
+            self._stdout_buffer=bytearray()
+            def drain_stdout():
+                try:
+                    while True:
+                        chunk=os.read(self.process.stdout.fileno(),65536)
+                        self._stdout_queue.put(chunk)
+                        if not chunk:break
+                except (OSError, ValueError) as exc:
+                    self._stdout_queue.put(exc)
+            self._stdout_reader=threading.Thread(target=drain_stdout,daemon=True)
+            self._stdout_reader.start()
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
         ready,_,_=self.receive();assert ready['type']=='ready',ready
@@ -91,6 +107,19 @@ class Host:
 
     def receive(self):
         def read(n):
+            if os.name == 'nt':
+                deadline=time.monotonic()+max(35,getattr(self,'receive_timeout',35))
+                while len(self._stdout_buffer)<n:
+                    try:
+                        chunk=self._stdout_queue.get(timeout=max(0,deadline-time.monotonic()))
+                    except queue.Empty:
+                        raise AssertionError('Plugin RPC timed out') from None
+                    if isinstance(chunk,Exception):raise AssertionError('Plugin stdout failed') from chunk
+                    if not chunk:raise AssertionError('Plugin stdout closed before complete RPC frame')
+                    self._stdout_buffer.extend(chunk)
+                result=bytes(self._stdout_buffer[:n])
+                del self._stdout_buffer[:n]
+                return result
             out=b''
             while len(out)<n:
                 if not select.select([self.process.stdout],[],[],max(35,getattr(self,'receive_timeout',35)))[0]:raise AssertionError('Plugin RPC timed out')
